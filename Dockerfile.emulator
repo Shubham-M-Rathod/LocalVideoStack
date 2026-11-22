@@ -1,0 +1,16 @@
+# Dockerfile for AWS Emulator (v1.x)
+# Official setup: Amazon Linux 2023 base + official AWS Emulator RPM
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+
+# Download and install the AWS Emulator RPM
+ADD https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator-x86_64.rpm /tmp/aws-emulator.rpm
+RUN rpm -i /tmp/aws-emulator.rpm \
+    && rm -f /tmp/aws-emulator.rpm \
+    && mkdir -p /root/.aws/emulator
+
+# Expose AWS Emulator default port
+EXPOSE 9297
+
+# Run emulator binding to all interfaces with authentication disabled for local testing
+ENTRYPOINT ["aws-emulator"]
+CMD ["-b", "0.0.0.0", "-p", "9297", "--auth", "off"]

@@ -1,0 +1,42 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: veloslab-engine
+  threads:
+    virtual:
+      enabled: true
+
+veloslab:
+  aws:
+    endpoint: https://127.0.0.1:9297
+    region: us-east-1
+    access-key: dummy
+    secret-key: dummy
+  storage:
+    shard-count: 16
+    bucket-prefix: slab-bucket
+    sqs-queue-name: compaction-queue
+  lsm:
+    l0-flush-threshold: 100       # entries per WAL batch
+    l0-flush-size-bytes: 262144   # 256 KB
+    l0-compact-threshold: 4       # L0 slabs before L1 merge
+    gc-grace-ms: 30000            # 30s grace before delete
+  cache:
+    max-direct-bytes: 402653184   # 384 MB off-heap ceiling
+  onnx:
+    vision-model-path: models/vision_model.onnx
+    text-model-path: models/text_model.onnx
+    tokenizer-path: models/tokenizer.json
+  latency-sim:
+    mode: OFF                     # OFF | CLOUD_WAN
+    s3-base-ms: 25
+    ddb-base-ms: 5
+    bandwidth-bytes-per-sec: 104857600  # 100 MB/s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics

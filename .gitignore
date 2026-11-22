@@ -1,0 +1,16 @@
+# Maven build output
+target/
+
+# Compiled Java files & logs
+*.class
+*.log
+*.jar
+*.war
+
+# IDE / Editor folders
+.vscode/
+.idea/
+*.iml
+
+# Local environment secrets 
+.env
