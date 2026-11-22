@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   aws-emulator:
     build:
@@ -14,5 +12,5 @@ services:
         limits:
           memory: 1024M
     volumes:
-      - ~/.aws/emulator:/root/.aws/emulator
+      - "${USERPROFILE}/.aws/emulator:/home/emulator/.aws/emulator"
     restart: unless-stopped

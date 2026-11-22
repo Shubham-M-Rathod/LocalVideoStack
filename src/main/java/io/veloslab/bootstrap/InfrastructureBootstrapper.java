@@ -2,9 +2,10 @@ package io.veloslab.bootstrap;
 
 import io.veloslab.config.VeloSlabProperties;
 import io.veloslab.storage.StorageAdapter;
-import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.*;
@@ -37,11 +38,19 @@ public class InfrastructureBootstrapper {
         this.sqsClient = sqsClient;
     }
 
-    @PostConstruct
+    @EventListener(ApplicationReadyEvent.class)
+    public void onApplicationReady() {
+        init();
+    }
+
     public void init() {
+        log.info("==================================================================");
+        log.info(">>> [VeloSlab] Starting InfrastructureBootstrapper against endpoint: {}", props.getAws().getEndpoint());
+        log.info("==================================================================");
         createS3Buckets();
         createDynamoDbTables();
         createSqsQueues();
+        log.info(">>> [VeloSlab] Infrastructure bootstrap complete!");
     }
 
     private void createS3Buckets() {
@@ -54,6 +63,8 @@ public class InfrastructureBootstrapper {
                 log.debug("S3 bucket already exists (global): {}", bucketName);
             } catch (BucketAlreadyOwnedByYouException e) {
                 log.debug("S3 bucket already owned: {}", bucketName);
+            } catch (Exception e) {
+                log.error("Failed to connect/create S3 bucket {}: {}", bucketName, e.getMessage(), e);
             }
         }
     }
@@ -110,6 +121,8 @@ public class InfrastructureBootstrapper {
             log.info("Created DynamoDB table: {}", request.tableName());
         } catch (ResourceInUseException e) {
             log.debug("DynamoDB table already exists: {}", request.tableName());
+        } catch (Exception e) {
+            log.error("Failed to connect/create DynamoDB table {}: {}", request.tableName(), e.getMessage());
         }
     }
 
@@ -119,6 +132,8 @@ public class InfrastructureBootstrapper {
             log.info("Created SQS queue: compaction-queue");
         } catch (QueueNameExistsException e) {
             log.debug("SQS queue already exists: compaction-queue");
+        } catch (Exception e) {
+            log.error("Failed to connect/create SQS queue compaction-queue: {}", e.getMessage());
         }
     }
 }

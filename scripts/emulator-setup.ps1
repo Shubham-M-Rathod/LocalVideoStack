@@ -1,0 +1,5 @@
+$env:AWS_ACCESS_KEY_ID="test"
+$env:AWS_SECRET_ACCESS_KEY="test"
+$env:AWS_REGION="us-east-1"
+$env:AWS_ENDPOINT_URL="https://127.0.0.1:9297"
+$env:AWS_CA_BUNDLE="$env:USERPROFILE\.aws\emulator\9297\ca.pem"
