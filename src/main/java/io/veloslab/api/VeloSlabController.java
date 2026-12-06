@@ -2,10 +2,14 @@ package io.veloslab.api;
 
 import io.veloslab.cache.OffHeapSlabCache;
 import io.veloslab.embedding.EmbeddingEngine;
+import io.veloslab.lsm.DynamoDbManifestRepository;
 import io.veloslab.lsm.DynamoDbWalWriter;
 import io.veloslab.lsm.LsmCompactorService;
 import io.veloslab.model.CalibrationData;
+import io.veloslab.model.ClusterManifest;
 import io.veloslab.model.FrameRecord;
+import io.veloslab.model.RetiredSlab;
+import io.veloslab.model.SlabPointer;
 import io.veloslab.quantization.Sq8Quantizer;
 import io.veloslab.repository.CalibrationRepository;
 import io.veloslab.search.VectorSearchService;
@@ -13,6 +17,7 @@ import io.veloslab.storage.StorageAdapter;
 import io.veloslab.video.VideoFrameExtractor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -53,6 +58,7 @@ public class VeloSlabController {
     private final OffHeapSlabCache slabCache;
     private final StorageAdapter storage;
     private final VideoFrameExtractor videoExtractor;
+    private final DynamoDbManifestRepository manifestRepo;
 
     public VeloSlabController(Sq8Quantizer quantizer,
                               CalibrationRepository calibrationRepo,
@@ -62,7 +68,8 @@ public class VeloSlabController {
                               VectorSearchService searchService,
                               OffHeapSlabCache slabCache,
                               StorageAdapter storage,
-                              VideoFrameExtractor videoExtractor) {
+                              VideoFrameExtractor videoExtractor,
+                              DynamoDbManifestRepository manifestRepo) {
         this.quantizer = quantizer;
         this.calibrationRepo = calibrationRepo;
         this.embeddingEngine = embeddingEngine;
@@ -72,6 +79,7 @@ public class VeloSlabController {
         this.slabCache = slabCache;
         this.storage = storage;
         this.videoExtractor = videoExtractor;
+        this.manifestRepo = manifestRepo;
     }
 
     @PostMapping("/calibrate/bootstrap")
@@ -145,6 +153,8 @@ public class VeloSlabController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(defaultValue = "0.5") double fps,
             @RequestParam(defaultValue = "120") int maxFrames,
+            @RequestParam(defaultValue = "0.025") double minDiffRatio,
+            @RequestParam(defaultValue = "false") boolean includeThumbnails,
             @RequestParam(defaultValue = "true") boolean autoFlush) throws IOException {
         if (!quantizer.isCalibrated()) {
             bootstrapCalibration(2000, 16);
@@ -155,12 +165,27 @@ public class VeloSlabController {
         Path tempVideo = Files.createTempFile("veloslab-", "-" + originalName.replaceAll("[^a-zA-Z0-9._-]", "_"));
         try {
             file.transferTo(tempVideo);
-            List<VideoFrameExtractor.ExtractedFrame> frames = videoExtractor.extractFrames(tempVideo, fps, maxFrames);
+
+            long t0 = System.nanoTime();
+            VideoFrameExtractor.ExtractionResult extracted =
+                    videoExtractor.extractForInference(tempVideo, fps, maxFrames, includeThumbnails, minDiffRatio);
+            List<VideoFrameExtractor.ExtractedFrame> frames = extracted.frames();
+            long extractMs = (System.nanoTime() - t0) / 1_000_000L;
+
+            long t1 = System.nanoTime();
+            List<BufferedImage> images = frames.stream()
+                    .map(VideoFrameExtractor.ExtractedFrame::resizedImage)
+                    .toList();
+            List<float[]> embeddings = embeddingEngine.embedImages(images);
+            long embedMs = (System.nanoTime() - t1) / 1_000_000L;
+
+            long t2 = System.nanoTime();
             List<Long> timestamps = new ArrayList<>(frames.size());
             boolean usedOnnx = false;
 
-            for (VideoFrameExtractor.ExtractedFrame frame : frames) {
-                float[] emb = embeddingEngine.embedImage(frame.jpegBytes());
+            for (int i = 0; i < frames.size(); i++) {
+                VideoFrameExtractor.ExtractedFrame frame = frames.get(i);
+                float[] emb = embeddings.get(i);
                 if (isNonZero(emb)) {
                     usedOnnx = true;
                 } else {
@@ -184,17 +209,60 @@ public class VeloSlabController {
                 walWriter.flush();
                 jobsProcessed = compactor.drainCompactionQueue();
             }
+            long storageMs = (System.nanoTime() - t2) / 1_000_000L;
 
             return ResponseEntity.ok(Map.of(
                     "videoUri", videoUri,
                     "framesExtracted", frames.size(),
+                    "skippedStaticFrames", extracted.skippedStaticFrames(),
                     "compactionJobsProcessed", jobsProcessed,
                     "embeddingMode", usedOnnx ? "ONNX_MOBILECLIP" : "PIXEL_FALLBACK_NO_ONNX_MODELS",
+                    "extractMs", extractMs,
+                    "embedMs", embedMs,
+                    "storageMs", storageMs,
                     "timestampsMs", timestamps
             ));
         } finally {
             Files.deleteIfExists(tempVideo);
         }
+    }
+
+    @DeleteMapping("/reset")
+    public ResponseEntity<Map<String, Object>> resetAllPocData(
+            @RequestParam(defaultValue = "64") int maxClusters) {
+        int slabsDeleted = 0;
+        int clustersCleared = 0;
+        for (int cid = 0; cid < maxClusters; cid++) {
+            ClusterManifest m = manifestRepo.loadOrEmpty(cid);
+            if (m.version() == 0 && m.activeL0Slabs().isEmpty() && m.activeL1Slabs().isEmpty() && m.retiredSlabs().isEmpty()) {
+                continue;
+            }
+            for (SlabPointer p : m.activeL0Slabs()) {
+                storage.deleteObject(p.bucket(), p.key());
+                slabCache.evict(p.bucket() + "/" + p.key());
+                slabsDeleted++;
+            }
+            for (SlabPointer p : m.activeL1Slabs()) {
+                storage.deleteObject(p.bucket(), p.key());
+                slabCache.evict(p.bucket() + "/" + p.key());
+                slabsDeleted++;
+            }
+            for (RetiredSlab r : m.retiredSlabs()) {
+                storage.deleteObject(r.bucket(), r.key());
+                slabCache.evict(r.bucket() + "/" + r.key());
+                slabsDeleted++;
+            }
+            storage.deleteItem(DynamoDbManifestRepository.TABLE_NAME,
+                    Map.of("cluster_id", software.amazon.awssdk.services.dynamodb.model.AttributeValue.builder()
+                            .n(String.valueOf(cid)).build()));
+            clustersCleared++;
+        }
+        storage.resetMetrics();
+        return ResponseEntity.ok(Map.of(
+                "status", "cleared",
+                "clustersCleared", clustersCleared,
+                "s3SlabsDeleted", slabsDeleted
+        ));
     }
 
     @PostMapping(value = "/ingest/frame", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)

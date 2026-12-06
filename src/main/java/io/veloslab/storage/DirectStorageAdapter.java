@@ -123,23 +123,32 @@ public class DirectStorageAdapter implements StorageAdapter {
                                       Map<String, AttributeValue> conditionValues) {
         apiCallCount.incrementAndGet();
 
-        // Build AttributeValueUpdate map from updates
-        Map<String, AttributeValueUpdate> attributeUpdates = updates.entrySet().stream()
-                .collect(Collectors.toMap(
-                        Map.Entry::getKey,
-                        e -> AttributeValueUpdate.builder()
-                                .value(e.getValue())
-                                .action(AttributeAction.PUT)
-                                .build()
-                ));
+        Map<String, String> exprNames = new java.util.HashMap<>();
+        Map<String, AttributeValue> exprValues = new java.util.HashMap<>();
+        if (conditionValues != null) {
+            exprValues.putAll(conditionValues);
+        }
+
+        StringBuilder setExpr = new StringBuilder("SET ");
+        int idx = 0;
+        for (Map.Entry<String, AttributeValue> entry : updates.entrySet()) {
+            if (idx > 0) setExpr.append(", ");
+            String nameKey = "#attr" + idx;
+            String valKey = ":upd" + idx;
+            exprNames.put(nameKey, entry.getKey());
+            exprValues.put(valKey, entry.getValue());
+            setExpr.append(nameKey).append(" = ").append(valKey);
+            idx++;
+        }
 
         try {
             dynamoDbClient.updateItem(UpdateItemRequest.builder()
                     .tableName(tableName)
                     .key(key)
-                    .attributeUpdates(attributeUpdates)
+                    .updateExpression(setExpr.toString())
+                    .expressionAttributeNames(exprNames)
+                    .expressionAttributeValues(exprValues)
                     .conditionExpression(conditionExpression)
-                    .expressionAttributeValues(conditionValues)
                     .build());
             return true;
         } catch (ConditionalCheckFailedException e) {

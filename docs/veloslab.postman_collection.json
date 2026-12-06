@@ -35,8 +35,8 @@
           "host": ["{{baseUrl}}"],
           "path": ["api", "v1", "calibrate", "bootstrap"],
           "query": [
-            { "key": "samples", "value": "2000" },
-            { "key": "clusters", "value": "16" }
+            { "key": "samples", "value": "2000", "description": "Number of sample 512-dim vectors used to fit SQ8 min/max percentiles and K-means centroids." },
+            { "key": "clusters", "value": "16", "description": "Number of IVF cluster partitions (K) to create." }
           ]
         }
       }
@@ -69,10 +69,12 @@
         "body": {
           "mode": "formdata",
           "formdata": [
-            { "key": "file", "type": "file", "src": [] },
-            { "key": "fps", "value": "0.5", "type": "text" },
-            { "key": "maxFrames", "value": "60", "type": "text" },
-            { "key": "autoFlush", "value": "true", "type": "text" }
+            { "key": "file", "type": "file", "src": [], "description": "MP4/MOV video file to decode and index." },
+            { "key": "fps", "value": "0.5", "type": "text", "description": "Keyframe sampling rate in frames per second (0.5 = 1 frame every 2 seconds)." },
+            { "key": "maxFrames", "value": "120", "type": "text", "description": "Maximum number of keyframes to index from the video." },
+            { "key": "minDiffRatio", "value": "0.025", "type": "text", "description": "Pixel-diff threshold (0.025 = 2.5%) to skip static/duplicate frames before ONNX inference." },
+            { "key": "includeThumbnails", "value": "false", "type": "text", "description": "Set true to JPEG-encode and store frame thumbnails inside the .vslab file." },
+            { "key": "autoFlush", "value": "true", "type": "text", "description": "If true, immediately flushes WAL to S3 .vslab so frames are searchable right away." }
           ]
         },
         "url": {
@@ -91,11 +93,11 @@
         "body": {
           "mode": "formdata",
           "formdata": [
-            { "key": "file", "type": "file", "src": [] },
-            { "key": "videoUri", "value": "s3://videos/demo.mp4", "type": "text" },
-            { "key": "timestampMs", "value": "12000", "type": "text" },
-            { "key": "captionHint", "value": "red sports car crossing bridge", "type": "text" },
-            { "key": "autoFlush", "value": "true", "type": "text" }
+            { "key": "file", "type": "file", "src": [], "description": "JPEG or PNG image file representing the video frame." },
+            { "key": "videoUri", "value": "s3://videos/demo.mp4", "type": "text", "description": "Logical video identifier/URI returned in search results." },
+            { "key": "timestampMs", "value": "12000", "type": "text", "description": "Frame timestamp in milliseconds (e.g. 12000 = 00:12)." },
+            { "key": "captionHint", "value": "red sports car crossing bridge", "type": "text", "description": "Optional text fallback used only if ONNX vision model is not loaded." },
+            { "key": "autoFlush", "value": "true", "type": "text", "description": "If true, immediately flushes WAL to S3 .vslab so the frame is searchable right away." }
           ]
         },
         "url": {
@@ -129,9 +131,9 @@
           "host": ["{{baseUrl}}"],
           "path": ["api", "v1", "search"],
           "query": [
-            { "key": "q", "value": "red car bridge" },
-            { "key": "topK", "value": "5" },
-            { "key": "nprobe", "value": "4" }
+            { "key": "q", "value": "red car bridge", "description": "Natural-language search query text." },
+            { "key": "topK", "value": "5", "description": "Maximum number of ranked frame results to return." },
+            { "key": "nprobe", "value": "4", "description": "Number of nearest IVF clusters to scan (higher = higher recall, more slabs read)." }
           ]
         }
       }
@@ -146,6 +148,22 @@
           "raw": "{{baseUrl}}/api/v1/stats",
           "host": ["{{baseUrl}}"],
           "path": ["api", "v1", "stats"]
+        }
+      }
+    },
+    {
+      "name": "6. Clear PoC Data",
+      "request": {
+        "method": "DELETE",
+        "description": "Deletes all uploaded S3 .vslab objects, clears ClusterManifest entries, evicts off-heap cache, and resets API counters.",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/reset?maxClusters=64",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "reset"],
+          "query": [
+            { "key": "maxClusters", "value": "64", "description": "Maximum cluster ID range (0..maxClusters-1) to scan and delete." }
+          ]
         }
       }
     }

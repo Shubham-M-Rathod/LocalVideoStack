@@ -83,16 +83,16 @@
       <version>1.5.6-3</version>
     </dependency>
 
-    <!-- Pure-Java MP4 frame extraction (fallback when ffmpeg CLI is absent) -->
+    <!-- Native FFmpeg MP4/HEVC/H.264 frame extraction (no external install needed) -->
     <dependency>
-      <groupId>org.jcodec</groupId>
-      <artifactId>jcodec</artifactId>
-      <version>0.2.5</version>
+      <groupId>org.bytedeco</groupId>
+      <artifactId>javacv</artifactId>
+      <version>1.5.11</version>
     </dependency>
     <dependency>
-      <groupId>org.jcodec</groupId>
-      <artifactId>jcodec-javase</artifactId>
-      <version>0.2.5</version>
+      <groupId>org.bytedeco</groupId>
+      <artifactId>ffmpeg-platform</artifactId>
+      <version>7.1-1.5.11</version>
     </dependency>
 
     <!-- SLF4J (version managed by Spring Boot) -->

@@ -13,7 +13,9 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.nio.FloatBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -84,8 +86,11 @@ public class EmbeddingEngine {
         }
         try {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
+            int threads = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
+            opts.setIntraOpNumThreads(threads);
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
             OrtSession session = env.createSession(f.getAbsolutePath(), opts);
-            log.info("Loaded ONNX {} model from '{}'", label, path);
+            log.info("Loaded ONNX {} model from '{}' (intraOpThreads={})", label, path, threads);
             return session;
         } catch (OrtException e) {
             log.error("Failed to load ONNX {} model from '{}': {}", label, path, e.getMessage(), e);
@@ -106,46 +111,86 @@ public class EmbeddingEngine {
             return new float[EMBED_DIM];
         }
         try {
-            // Decode and scale to IMG_SIZE x IMG_SIZE
             BufferedImage src = ImageIO.read(new ByteArrayInputStream(jpegBytes));
             if (src == null) {
                 log.warn("Could not decode JPEG bytes – returning zero embedding");
                 return new float[EMBED_DIM];
             }
-            BufferedImage scaled = new BufferedImage(IMG_SIZE, IMG_SIZE, BufferedImage.TYPE_INT_RGB);
-            Graphics2D g = scaled.createGraphics();
-            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            g.drawImage(src, 0, 0, IMG_SIZE, IMG_SIZE, null);
-            g.dispose();
-
-            // Build CHW float tensor [1, 3, 256, 256]
-            float[] pixelData = new float[3 * IMG_SIZE * IMG_SIZE];
-            for (int y = 0; y < IMG_SIZE; y++) {
-                for (int x = 0; x < IMG_SIZE; x++) {
-                    int rgb = scaled.getRGB(x, y);
-                    float r = ((rgb >> 16) & 0xFF) / 255.0f;
-                    float g2 = ((rgb >> 8) & 0xFF) / 255.0f;
-                    float b = (rgb & 0xFF) / 255.0f;
-                    int base = y * IMG_SIZE + x;
-                    pixelData[base]                       = r;
-                    pixelData[IMG_SIZE * IMG_SIZE + base] = g2;
-                    pixelData[2 * IMG_SIZE * IMG_SIZE + base] = b;
-                }
-            }
-
-            long[] shape = {1, 3, IMG_SIZE, IMG_SIZE};
-            try (OnnxTensor tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(pixelData), shape)) {
-                String inputName = visionSession.getInputInfo().keySet().iterator().next();
-                Map<String, OnnxTensor> inputs = Collections.singletonMap(inputName, tensor);
-                try (OrtSession.Result result = visionSession.run(inputs)) {
-                    float[] raw = extractFloat512(result);
-                    return l2Normalize(raw);
-                }
-            }
+            return embedImages(List.of(src)).get(0);
         } catch (Exception e) {
             log.error("embedImage failed: {}", e.getMessage(), e);
             return new float[EMBED_DIM];
         }
+    }
+
+    /**
+     * Micro-batched image embedding ({@code batch <= 8}) accepting {@link BufferedImage}
+     * directly without intermediate JPEG encode/decode overhead.
+     */
+    public List<float[]> embedImages(List<BufferedImage> images) {
+        if (images == null || images.isEmpty()) {
+            return List.of();
+        }
+        if (visionSession == null) {
+            List<float[]> zeros = new ArrayList<>(images.size());
+            for (int i = 0; i < images.size(); i++) zeros.add(new float[EMBED_DIM]);
+            return zeros;
+        }
+
+        final int maxBatch = 8;
+        List<float[]> allEmbeddings = new ArrayList<>(images.size());
+        try {
+            String inputName = visionSession.getInputInfo().keySet().iterator().next();
+            for (int start = 0; start < images.size(); start += maxBatch) {
+                int end = Math.min(start + maxBatch, images.size());
+                int batch = end - start;
+                float[] pixelData = new float[batch * 3 * IMG_SIZE * IMG_SIZE];
+
+                for (int bIdx = 0; bIdx < batch; bIdx++) {
+                    BufferedImage scaled = ensure256Rgb(images.get(start + bIdx));
+                    int imgOffset = bIdx * 3 * IMG_SIZE * IMG_SIZE;
+                    for (int y = 0; y < IMG_SIZE; y++) {
+                        for (int x = 0; x < IMG_SIZE; x++) {
+                            int rgb = scaled.getRGB(x, y);
+                            int base = y * IMG_SIZE + x;
+                            pixelData[imgOffset + base] = ((rgb >> 16) & 0xFF) / 255.0f;
+                            pixelData[imgOffset + IMG_SIZE * IMG_SIZE + base] = ((rgb >> 8) & 0xFF) / 255.0f;
+                            pixelData[imgOffset + 2 * IMG_SIZE * IMG_SIZE + base] = (rgb & 0xFF) / 255.0f;
+                        }
+                    }
+                }
+
+                long[] shape = {batch, 3, IMG_SIZE, IMG_SIZE};
+                try (OnnxTensor tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(pixelData), shape);
+                     OrtSession.Result result = visionSession.run(Collections.singletonMap(inputName, tensor))) {
+                    float[][] nested = (float[][]) ((OnnxTensor) result.get(0)).getValue();
+                    for (int bIdx = 0; bIdx < batch; bIdx++) {
+                        float[] out = new float[EMBED_DIM];
+                        System.arraycopy(nested[bIdx], 0, out, 0, Math.min(nested[bIdx].length, EMBED_DIM));
+                        allEmbeddings.add(l2Normalize(out));
+                    }
+                }
+            }
+            return allEmbeddings;
+        } catch (Exception e) {
+            log.error("embedImages batch failed: {}", e.getMessage(), e);
+            List<float[]> zeros = new ArrayList<>(images.size());
+            for (int i = 0; i < images.size(); i++) zeros.add(new float[EMBED_DIM]);
+            return zeros;
+        }
+    }
+
+    private static BufferedImage ensure256Rgb(BufferedImage src) {
+        if (src.getWidth() == IMG_SIZE && src.getHeight() == IMG_SIZE
+                && src.getType() == BufferedImage.TYPE_INT_RGB) {
+            return src;
+        }
+        BufferedImage scaled = new BufferedImage(IMG_SIZE, IMG_SIZE, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = scaled.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.drawImage(src, 0, 0, IMG_SIZE, IMG_SIZE, null);
+        g.dispose();
+        return scaled;
     }
 
     /**
