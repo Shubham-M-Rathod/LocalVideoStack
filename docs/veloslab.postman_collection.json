@@ -1,0 +1,153 @@
+{
+  "info": {
+    "name": "VeloSlab API v1",
+    "description": "End-to-end API collection for calibrating, ingesting, flushing/compacting, searching, and inspecting VeloSlab.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080"
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Health Check",
+      "request": {
+        "method": "GET",
+        "description": "Checks whether the Spring Boot application is running and ready to accept traffic.",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/actuator/health",
+          "host": ["{{baseUrl}}"],
+          "path": ["actuator", "health"]
+        }
+      }
+    },
+    {
+      "name": "1. Bootstrap Calibration",
+      "request": {
+        "method": "POST",
+        "description": "Generates sample 512-dim vectors, runs K-means + p0.5/p99.5 SQ8 calibration, saves the centroids/scale/offset to DynamoDB (GlobalCalibration), and loads them into memory. Run once before ingesting.",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/calibrate/bootstrap?samples=2000&clusters=16",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "calibrate", "bootstrap"],
+          "query": [
+            { "key": "samples", "value": "2000" },
+            { "key": "clusters", "value": "16" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "2. Ingest Frames",
+      "request": {
+        "method": "POST",
+        "description": "Accepts a batch of video frame records (vector, imageBase64, or captionHint), quantizes each 512-dim embedding to int8 SQ8, assigns an IVF cluster ID, and buffers them in the Write-Ahead Log (WalLog) for S3 compaction.",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "[\n  {\n    \"videoUri\": \"s3://videos/traffic.mp4\",\n    \"timestampMs\": 12000,\n    \"captionHint\": \"red sports car crossing bridge\"\n  },\n  {\n    \"videoUri\": \"s3://videos/kitchen.mp4\",\n    \"timestampMs\": 45000,\n    \"captionHint\": \"chef chopping onions on wooden board\"\n  },\n  {\n    \"videoUri\": \"s3://videos/park.mp4\",\n    \"timestampMs\": 82000,\n    \"captionHint\": \"golden retriever running on grass\"\n  }\n]"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/ingest",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "ingest"]
+        }
+      }
+    },
+    {
+      "name": "2b. Upload Video (.mp4)",
+      "request": {
+        "method": "POST",
+        "description": "Upload a real .mp4 video file via multipart/form-data. Automatically extracts timestamped keyframes, embeds them, writes to WAL, and flushes/compacts to S3 .vslab.",
+        "header": [],
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            { "key": "file", "type": "file", "src": [] },
+            { "key": "fps", "value": "0.5", "type": "text" },
+            { "key": "maxFrames", "value": "60", "type": "text" },
+            { "key": "autoFlush", "value": "true", "type": "text" }
+          ]
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/ingest/video",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "ingest", "video"]
+        }
+      }
+    },
+    {
+      "name": "2c. Upload Single Frame (.jpg)",
+      "request": {
+        "method": "POST",
+        "description": "Upload a single JPEG/PNG frame with its videoUri, timestampMs, and optional captionHint via multipart/form-data.",
+        "header": [],
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            { "key": "file", "type": "file", "src": [] },
+            { "key": "videoUri", "value": "s3://videos/demo.mp4", "type": "text" },
+            { "key": "timestampMs", "value": "12000", "type": "text" },
+            { "key": "captionHint", "value": "red sports car crossing bridge", "type": "text" },
+            { "key": "autoFlush", "value": "true", "type": "text" }
+          ]
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/ingest/frame",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "ingest", "frame"]
+        }
+      }
+    },
+    {
+      "name": "3. Flush WAL & Compact",
+      "request": {
+        "method": "POST",
+        "description": "Forces buffered WAL records to DynamoDB, drains SQS compaction-queue to write Zstd-compressed L0 .vslab files to S3, merges >= 4 L0 slabs into a sorted L1 slab, and runs grace-period garbage collection on retired slabs.",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/flush",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "flush"]
+        }
+      }
+    },
+    {
+      "name": "4. Search Vectors",
+      "request": {
+        "method": "GET",
+        "description": "Encodes the text query, probes the top nprobe IVF clusters, fetches active L0/L1 slabs from off-heap MemorySegment L1 cache or S3, dequantizes SQ8 vectors, and ranks topK matches using SIMD FloatVector dot product.",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/search?q=red car bridge&topK=5&nprobe=4",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "search"],
+          "query": [
+            { "key": "q", "value": "red car bridge" },
+            { "key": "topK", "value": "5" },
+            { "key": "nprobe", "value": "4" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "5. Engine Stats",
+      "request": {
+        "method": "GET",
+        "description": "Returns live operational metrics: calibration status, unflushed WAL record count, off-heap MemorySegment cache bytes used, and cumulative AWS API calls and bytes transferred.",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/stats",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "stats"]
+        }
+      }
+    }
+  ]
+}

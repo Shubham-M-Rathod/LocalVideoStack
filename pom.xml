@@ -73,7 +73,7 @@
     <dependency>
       <groupId>com.microsoft.onnxruntime</groupId>
       <artifactId>onnxruntime</artifactId>
-      <version>1.19.2</version>
+      <version>1.21.0</version>
     </dependency>
 
     <!-- Zstd compression -->
@@ -81,6 +81,18 @@
       <groupId>com.github.luben</groupId>
       <artifactId>zstd-jni</artifactId>
       <version>1.5.6-3</version>
+    </dependency>
+
+    <!-- Pure-Java MP4 frame extraction (fallback when ffmpeg CLI is absent) -->
+    <dependency>
+      <groupId>org.jcodec</groupId>
+      <artifactId>jcodec</artifactId>
+      <version>0.2.5</version>
+    </dependency>
+    <dependency>
+      <groupId>org.jcodec</groupId>
+      <artifactId>jcodec-javase</artifactId>
+      <version>0.2.5</version>
     </dependency>
 
     <!-- SLF4J (version managed by Spring Boot) -->

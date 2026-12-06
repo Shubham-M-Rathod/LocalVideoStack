@@ -38,6 +38,7 @@ public class EmbeddingEngine {
     private OrtEnvironment env;
     private OrtSession    visionSession;   // nullable – absent if model file missing
     private OrtSession    textSession;     // nullable – absent if model file missing
+    private ClipBpeTokenizer bpeTokenizer; // nullable – falls back to ASCII stub if missing
 
     private final VeloSlabProperties props;
 
@@ -56,6 +57,19 @@ public class EmbeddingEngine {
 
         visionSession = loadSession(props.getOnnx().getVisionModelPath(), "vision");
         textSession   = loadSession(props.getOnnx().getTextModelPath(),   "text");
+        loadTokenizer(props.getOnnx().getTokenizerPath());
+    }
+
+    private void loadTokenizer(String path) {
+        if (path == null || path.isBlank()) return;
+        File f = new File(path);
+        if (!f.exists()) return;
+        try {
+            bpeTokenizer = ClipBpeTokenizer.load(f);
+            log.info("Loaded CLIP BPE tokenizer from '{}'", path);
+        } catch (Exception e) {
+            log.warn("Could not load BPE tokenizer from '{}' ({}) – using ASCII stub", path, e.getMessage());
+        }
     }
 
     private OrtSession loadSession(String path, String label) {
@@ -173,6 +187,9 @@ public class EmbeddingEngine {
      * TOKEN_LEN slots with SoT at index 0 and EoT after the last real token.
      */
     private long[] tokenise(String text) {
+        if (bpeTokenizer != null) {
+            return bpeTokenizer.tokenize(text);
+        }
         long[] ids = new long[TOKEN_LEN];
         ids[0] = SOT_TOKEN;
         byte[] ascii = text.getBytes(java.nio.charset.StandardCharsets.US_ASCII);

@@ -43,7 +43,7 @@ def export_models(output_dir: Path):
         input_names=["pixel_values"],
         output_names=["image_embeds"],
         dynamic_axes={"pixel_values": {0: "batch"}, "image_embeds": {0: "batch"}},
-        opset_version=17
+        opset_version=18
     )
     print("  -> vision_model.onnx saved")
 
@@ -62,18 +62,24 @@ def export_models(output_dir: Path):
         input_names=["input_ids"],
         output_names=["text_embeds"],
         dynamic_axes={"input_ids": {0: "batch"}, "text_embeds": {0: "batch"}},
-        opset_version=17
+        opset_version=18
     )
     print("  -> text_model.onnx saved")
 
     # --- Save tokenizer ---
-    # open_clip tokenizer is BPE; save the vocab/merges for DJL
-    # For now, save a placeholder tokenizer.json
     import json
-    tok_data = {"type": "clip_bpe", "note": "Use open_clip tokenizer for exact BPE"}
-    with open(output_dir / "tokenizer.json", "w") as f:
+    merges = [f"{a} {b}" for (a, b), _ in sorted(tokenizer.bpe_ranks.items(), key=lambda kv: kv[1])]
+    tok_data = {
+        "type": "clip_bpe",
+        "sot_token_id": tokenizer.sot_token_id,
+        "eot_token_id": tokenizer.eot_token_id,
+        "context_length": tokenizer.context_length,
+        "encoder": tokenizer.encoder,
+        "merges": merges,
+    }
+    with open(output_dir / "tokenizer.json", "w", encoding="utf-8") as f:
         json.dump(tok_data, f)
-    print("  -> tokenizer.json saved (placeholder)")
+    print(f"  -> tokenizer.json saved ({len(tokenizer.encoder)} vocab, {len(merges)} merges)")
 
     # --- Generate golden parity vectors ---
     print("Generating golden parity vectors...")

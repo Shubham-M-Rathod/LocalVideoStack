@@ -123,6 +123,31 @@ public class Sq8Quantizer {
         return best;
     }
 
+    /** Returns {@code true} if calibration scale/offset/centroids are loaded. */
+    public boolean isCalibrated() {
+        return scale != null && offset != null;
+    }
+
+    /**
+     * Return up to {@code nprobe} nearest centroid IDs to {@code vector}, sorted closest-first.
+     * Falls back to {@code [0]} if centroids have not been calibrated yet.
+     */
+    public int[] topNClusters(float[] vector, int nprobe) {
+        float[][] c = centroids;
+        if (c == null || c.length == 0) return new int[]{0};
+        int count = Math.min(Math.max(1, nprobe), c.length);
+        Integer[] idx = new Integer[c.length];
+        float[] dists = new float[c.length];
+        for (int k = 0; k < c.length; k++) {
+            idx[k] = k;
+            dists[k] = l2DistSq(vector, c[k]);
+        }
+        Arrays.sort(idx, Comparator.comparingDouble(k -> dists[k]));
+        int[] out = new int[count];
+        for (int i = 0; i < count; i++) out[i] = idx[i];
+        return out;
+    }
+
     /**
      * Run K-means on {@code sampleVectors} to produce scale/offset (p0.5–p99.5
      * percentile range) and {@code kClusters} centroids, then return a
