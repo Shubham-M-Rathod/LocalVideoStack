@@ -168,8 +168,9 @@ public class Sq8Quantizer {
             float lo = percentile(dimBuf, 0.5);
             float hi = percentile(dimBuf, 99.5);
             float range = hi - lo;
-            calOffset[d] = lo;
-            calScale[d]  = (range < 1e-8f) ? 1.0f : range / 255.0f;
+            float s = (range < 1e-8f) ? 1.0f : range / 255.0f;
+            calScale[d]  = s;
+            calOffset[d] = lo + 128.0f * s;
         }
 
         // --- K-means (20 iterations) ---
@@ -194,10 +195,17 @@ public class Sq8Quantizer {
             }
             for (int c = 0; c < k; c++) {
                 if (counts[c] > 0) {
-                    for (int d = 0; d < DIM; d++) newCentroids[c][d] /= counts[c];
+                    float normSq = 0f;
+                    for (int d = 0; d < DIM; d++) {
+                        newCentroids[c][d] /= counts[c];
+                        normSq += newCentroids[c][d] * newCentroids[c][d];
+                    }
+                    float invNorm = (normSq > 1e-12f) ? (float) (1.0 / Math.sqrt(normSq)) : 1.0f;
+                    for (int d = 0; d < DIM; d++) {
+                        newCentroids[c][d] *= invNorm;
+                    }
                 } else {
-                    // Re-seed from a random sample to avoid dead centroid
-                    newCentroids[c] = sampleVectors.get(new Random().nextInt(n)).clone();
+                    newCentroids[c] = sampleVectors.get(new Random(42 + iter * 31L + c).nextInt(n)).clone();
                 }
             }
             kCentroids = newCentroids;

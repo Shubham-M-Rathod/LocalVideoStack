@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.awt.image.DataBufferInt;
 
 /**
  * Loads ONNX vision and text models and produces L2-normalised 512-dim embeddings.
@@ -36,6 +37,9 @@ public class EmbeddingEngine {
     private static final int TOKEN_LEN   = 77;
     private static final long SOT_TOKEN  = 49406L;
     private static final long EOT_TOKEN  = 49407L;
+
+    private static final int PLANE_SIZE = IMG_SIZE * IMG_SIZE;
+    private static final float INV_255  = 1.0f / 255.0f;
 
     private OrtEnvironment env;
     private OrtSession    visionSession;   // nullable – absent if model file missing
@@ -86,7 +90,9 @@ public class EmbeddingEngine {
         }
         try {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-            int threads = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
+            opts.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL);
+            opts.setInterOpNumThreads(1);
+            int threads = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 4));
             opts.setIntraOpNumThreads(threads);
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
             OrtSession session = env.createSession(f.getAbsolutePath(), opts);

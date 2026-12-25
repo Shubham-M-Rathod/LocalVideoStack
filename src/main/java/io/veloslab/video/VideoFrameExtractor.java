@@ -55,6 +55,9 @@ public class VideoFrameExtractor {
 
         try (FFmpegFrameGrabber grabber = new FFmpegFrameGrabber(videoFile.toFile());
              Java2DFrameConverter converter = new Java2DFrameConverter()) {
+            grabber.setImageWidth(THUMB_SIZE);
+            grabber.setImageHeight(THUMB_SIZE);
+            grabber.setOption("threads", "auto");
             grabber.start();
             long nextTargetUs = 0L;
             BufferedImage prevKept = null;

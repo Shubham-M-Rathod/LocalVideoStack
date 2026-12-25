@@ -113,6 +113,22 @@ public class InfrastructureBootstrapper {
                         )
                         .build()
         );
+
+        // VideoTranscripts: PK video_uri (S), SK start_ms (N)
+        createTable(
+                CreateTableRequest.builder()
+                        .tableName("VideoTranscripts")
+                        .billingMode(BillingMode.PAY_PER_REQUEST)
+                        .attributeDefinitions(
+                                AttributeDefinition.builder().attributeName("video_uri").attributeType(ScalarAttributeType.S).build(),
+                                AttributeDefinition.builder().attributeName("start_ms").attributeType(ScalarAttributeType.N).build()
+                        )
+                        .keySchema(
+                                KeySchemaElement.builder().attributeName("video_uri").keyType(KeyType.HASH).build(),
+                                KeySchemaElement.builder().attributeName("start_ms").keyType(KeyType.RANGE).build()
+                        )
+                        .build()
+        );
     }
 
     private void createTable(CreateTableRequest request) {

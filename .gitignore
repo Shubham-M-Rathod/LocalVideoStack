@@ -15,4 +15,8 @@ target/
 # Local environment secrets 
 .env
 
-.venv/
+# Ignore heavy ML weights and OS-specific binaries
+models/*.onnx
+models/*.onnx.data
+models/tokenizer.json
+models/whisper/

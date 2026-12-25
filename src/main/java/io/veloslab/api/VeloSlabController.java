@@ -15,6 +15,9 @@ import io.veloslab.repository.CalibrationRepository;
 import io.veloslab.search.VectorSearchService;
 import io.veloslab.storage.StorageAdapter;
 import io.veloslab.video.VideoFrameExtractor;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -39,6 +42,10 @@ import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
 
+import io.veloslab.repository.TranscriptRepository;
+import io.veloslab.video.AudioTranscriber;
+import java.util.LinkedHashMap;
+
 /**
  * REST API exposing calibration, WAL ingestion, LSM flush/compaction,
  * vector search, and live engine telemetry.
@@ -60,6 +67,10 @@ public class VeloSlabController {
     private final VideoFrameExtractor videoExtractor;
     private final DynamoDbManifestRepository manifestRepo;
 
+    private final AudioTranscriber audioTranscriber;
+    private final TranscriptRepository transcriptRepo;
+    private static final Logger log = LoggerFactory.getLogger(VeloSlabController.class);
+
     public VeloSlabController(Sq8Quantizer quantizer,
                               CalibrationRepository calibrationRepo,
                               EmbeddingEngine embeddingEngine,
@@ -69,7 +80,9 @@ public class VeloSlabController {
                               OffHeapSlabCache slabCache,
                               StorageAdapter storage,
                               VideoFrameExtractor videoExtractor,
-                              DynamoDbManifestRepository manifestRepo) {
+                              DynamoDbManifestRepository manifestRepo,
+                              AudioTranscriber audioTranscriber,
+                              TranscriptRepository transcriptRepo) {
         this.quantizer = quantizer;
         this.calibrationRepo = calibrationRepo;
         this.embeddingEngine = embeddingEngine;
@@ -80,6 +93,8 @@ public class VeloSlabController {
         this.storage = storage;
         this.videoExtractor = videoExtractor;
         this.manifestRepo = manifestRepo;
+        this.audioTranscriber = audioTranscriber;
+        this.transcriptRepo = transcriptRepo;
     }
 
     @PostMapping("/calibrate/bootstrap")
@@ -152,17 +167,17 @@ public class VeloSlabController {
     public ResponseEntity<Map<String, Object>> ingestVideo(
             @RequestParam("file") MultipartFile file,
             @RequestParam(defaultValue = "0.5") double fps,
-            @RequestParam(defaultValue = "120") int maxFrames,
+            @RequestParam(defaultValue = "300") int maxFrames,
             @RequestParam(defaultValue = "0.025") double minDiffRatio,
             @RequestParam(defaultValue = "false") boolean includeThumbnails,
-            @RequestParam(defaultValue = "true") boolean autoFlush) throws IOException {
-        if (!quantizer.isCalibrated()) {
-            bootstrapCalibration(2000, 16);
-        }
+            @RequestParam(defaultValue = "true") boolean autoFlush,
+            @RequestParam(defaultValue = "false") boolean recalibrate) throws IOException {
 
         String originalName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "upload.mp4";
         String videoUri = "s3://videos/" + originalName;
         Path tempVideo = Files.createTempFile("veloslab-", "-" + originalName.replaceAll("[^a-zA-Z0-9._-]", "_"));
+        boolean asrDispatched = false;
+
         try {
             file.transferTo(tempVideo);
 
@@ -177,6 +192,18 @@ public class VeloSlabController {
                     .map(VideoFrameExtractor.ExtractedFrame::resizedImage)
                     .toList();
             List<float[]> embeddings = embeddingEngine.embedImages(images);
+            List<float[]> realEmbeddings = embeddings.stream()
+                    .filter(VeloSlabController::isNonZero)
+                    .toList();
+
+            if ((!quantizer.isCalibrated() || recalibrate) && !realEmbeddings.isEmpty()) {
+                int k = Math.min(16, Math.max(1, realEmbeddings.size() / 8));
+                CalibrationData cal = quantizer.calibrate(realEmbeddings, k);
+                calibrationRepo.save(cal);
+                quantizer.loadCalibration(cal);
+            } else if (!quantizer.isCalibrated()) {
+                bootstrapCalibration(2000, 16);
+            }
             long embedMs = (System.nanoTime() - t1) / 1_000_000L;
 
             long t2 = System.nanoTime();
@@ -211,19 +238,45 @@ public class VeloSlabController {
             }
             long storageMs = (System.nanoTime() - t2) / 1_000_000L;
 
-            return ResponseEntity.ok(Map.of(
-                    "videoUri", videoUri,
-                    "framesExtracted", frames.size(),
-                    "skippedStaticFrames", extracted.skippedStaticFrames(),
-                    "compactionJobsProcessed", jobsProcessed,
-                    "embeddingMode", usedOnnx ? "ONNX_MOBILECLIP" : "PIXEL_FALLBACK_NO_ONNX_MODELS",
-                    "extractMs", extractMs,
-                    "embedMs", embedMs,
-                    "storageMs", storageMs,
-                    "timestampsMs", timestamps
-            ));
+            String asrStatus = "SKIPPED_UNAVAILABLE";
+            if (audioTranscriber.isAvailable()) {
+                Path videoForAsr = tempVideo;
+                Thread.ofVirtual().name("asr-" + originalName).start(() -> {
+                    long tAsr = System.nanoTime();
+                    try {
+                        List<AudioTranscriber.TranscriptSegment> segments = audioTranscriber.transcribe(videoForAsr);
+                        int saved = transcriptRepo.saveSegments(videoUri, segments);
+                        long asrMs = (System.nanoTime() - tAsr) / 1_000_000L;
+                        log.info("Async ASR finished for '{}' – saved {} segments in {} ms", videoUri, saved, asrMs);
+                    } catch (Exception e) {
+                        log.error("Async ASR failed for '{}': {}", videoUri, e.getMessage());
+                    } finally {
+                        try {
+                            Files.deleteIfExists(videoForAsr);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                });
+                asrDispatched = true;
+                asrStatus = "PROCESSING_ASYNC";
+            }
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("videoUri", videoUri);
+            response.put("framesExtracted", frames.size());
+            response.put("skippedStaticFrames", extracted.skippedStaticFrames());
+            response.put("asrStatus", asrStatus);
+            response.put("compactionJobsProcessed", jobsProcessed);
+            response.put("embeddingMode", usedOnnx ? "ONNX_MOBILECLIP" : "PIXEL_FALLBACK_NO_ONNX_MODELS");
+            response.put("extractMs", extractMs);
+            response.put("embedMs", embedMs);
+            response.put("storageMs", storageMs);
+            response.put("timestampsMs", timestamps);
+            return ResponseEntity.ok(response);
         } finally {
-            Files.deleteIfExists(tempVideo);
+            if (!asrDispatched) {
+                Files.deleteIfExists(tempVideo);
+            }
         }
     }
 
@@ -257,11 +310,13 @@ public class VeloSlabController {
                             .n(String.valueOf(cid)).build()));
             clustersCleared++;
         }
+        int transcriptsDeleted = transcriptRepo.deleteAll();
         storage.resetMetrics();
         return ResponseEntity.ok(Map.of(
                 "status", "cleared",
                 "clustersCleared", clustersCleared,
-                "s3SlabsDeleted", slabsDeleted
+                "s3SlabsDeleted", slabsDeleted,
+                "transcriptsDeleted", transcriptsDeleted
         ));
     }
 
@@ -325,7 +380,7 @@ public class VeloSlabController {
     public VectorSearchService.SearchResponse search(
             @RequestParam String q,
             @RequestParam(defaultValue = "10") int topK,
-            @RequestParam(defaultValue = "4") int nprobe) {
+            @RequestParam(defaultValue = "16") int nprobe) {
         return searchService.searchByText(q, topK, nprobe);
     }
 

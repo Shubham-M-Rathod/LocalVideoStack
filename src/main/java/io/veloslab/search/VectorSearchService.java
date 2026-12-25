@@ -15,13 +15,21 @@ import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import io.veloslab.repository.TranscriptRepository;
+import io.veloslab.repository.TranscriptRepository.TranscriptHit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * FR-06: Coalesced vector search over off-heap L1 cache and sharded S3 {@code .vslab} objects,
@@ -39,6 +47,16 @@ public class VectorSearchService {
     private final StorageAdapter storage;
     private final SlabSerializer slabSerializer;
     private final SimdReranker reranker;
+    private static final long TEMPORAL_WINDOW_MS = 3_000L;
+
+    private static final Logger log = LoggerFactory.getLogger(VectorSearchService.class);
+    private static final int RRF_K = 30;
+    private static final float TRANSCRIPT_WEIGHT = 0.6f;
+    private static final float MAX_ASR_COSINE_BOOST = 0.05f;
+    private static final float MIN_ASR_BOOST_SCORE = 0.65f;
+    private static final float MIN_ASR_STANDALONE_SCORE = 0.85f;
+
+    private final TranscriptRepository transcriptRepo;
 
     public VectorSearchService(EmbeddingEngine embeddingEngine,
                                Sq8Quantizer quantizer,
@@ -46,7 +64,8 @@ public class VectorSearchService {
                                OffHeapSlabCache slabCache,
                                StorageAdapter storage,
                                SlabSerializer slabSerializer,
-                               SimdReranker reranker) {
+                               SimdReranker reranker,
+                               TranscriptRepository transcriptRepo) {
         this.embeddingEngine = embeddingEngine;
         this.quantizer = quantizer;
         this.manifestRepo = manifestRepo;
@@ -54,17 +73,18 @@ public class VectorSearchService {
         this.storage = storage;
         this.slabSerializer = slabSerializer;
         this.reranker = reranker;
+        this.transcriptRepo = transcriptRepo;
     }
 
     public SearchResponse searchByText(String queryText, int topK, int nprobe) {
         long t0 = System.nanoTime();
         float[] queryVec = encodeTextOrFallback(queryText);
         long encoderMs = (System.nanoTime() - t0) / 1_000_000L;
-        return executeSearch(queryVec, topK, nprobe, encoderMs);
+        return executeSearch(queryVec, queryText, topK, nprobe, encoderMs);
     }
 
     public SearchResponse searchByVector(float[] queryVec, int topK, int nprobe) {
-        return executeSearch(l2Normalize(queryVec), topK, nprobe, 0L);
+        return executeSearch(l2Normalize(queryVec), null, topK, nprobe, 0L);
     }
 
     /**
@@ -96,7 +116,7 @@ public class VectorSearchService {
         return l2Normalize(vec);
     }
 
-    private SearchResponse executeSearch(float[] queryVec, int topK, int nprobe, long encoderMs) {
+     private SearchResponse executeSearch(float[] queryVec, String queryText, int topK, int nprobe, long encoderMs) {
         long callsBefore = storage.apiCallCount();
         long bytesBefore = storage.bytesTransferred();
         long tStorageStart = System.nanoTime();
@@ -113,7 +133,15 @@ public class VectorSearchService {
         AtomicInteger cacheMisses = new AtomicInteger(0);
 
         List<FrameRecord> candidates = fetchCandidatesParallel(slabsToFetch, cacheHits, cacheMisses);
-        List<SearchResult> results = rankCandidates(queryVec, candidates, topK);
+        List<TranscriptHit> transcriptHits = (queryText != null && !queryText.isBlank())
+                ? transcriptRepo.search(queryText, topK * 3)
+                : List.of();
+
+        int visualPool = transcriptHits.isEmpty() ? topK : Math.max(topK * 3, 20);
+        List<SearchResult> visualResults = rankCandidates(queryVec, candidates, visualPool);
+        List<SearchResult> results = transcriptHits.isEmpty()
+                ? visualResults
+                : fuseWithRrf(visualResults, transcriptHits, topK);
 
         long storageMs = (System.nanoTime() - tStorageStart) / 1_000_000L;
         long apiCalls = storage.apiCallCount() - callsBefore;
@@ -172,18 +200,111 @@ public class VectorSearchService {
         if (candidates.isEmpty() || topK <= 0) {
             return List.of();
         }
-        float[][] vectors = new float[candidates.size()][];
-        for (int i = 0; i < candidates.size(); i++) {
-            vectors[i] = quantizer.dequantize(candidates.get(i).sq8Vector());
+
+        int n = candidates.size();
+        float[] rawScores = new float[n];
+        Map<String, List<Integer>> byVideo = new HashMap<>();
+
+        for (int i = 0; i < n; i++) {
+            FrameRecord r = candidates.get(i);
+            rawScores[i] = reranker.dotProduct(queryVec, quantizer.dequantize(r.sq8Vector()));
+            byVideo.computeIfAbsent(r.videoUri(), k -> new ArrayList<>()).add(i);
         }
-        int[] ranked = reranker.rank(queryVec, vectors);
-        int limit = Math.min(topK, ranked.length);
-        List<SearchResult> out = new ArrayList<>(limit);
-        for (int i = 0; i < limit; i++) {
-            int idx = ranked[i];
+
+        // 1. Temporal smoothing: reinforce frames whose immediate neighbors also match
+        float[] smoothed = rawScores.clone();
+        for (List<Integer> idxs : byVideo.values()) {
+            idxs.sort(Comparator.comparingLong(i -> candidates.get(i).timestampMs()));
+            for (int pos = 0; pos < idxs.size(); pos++) {
+                int cur = idxs.get(pos);
+                long curTs = candidates.get(cur).timestampMs();
+                float neighborSum = 0f;
+                int neighborCount = 0;
+
+                if (pos > 0) {
+                    int prev = idxs.get(pos - 1);
+                    if (curTs - candidates.get(prev).timestampMs() <= TEMPORAL_WINDOW_MS) {
+                        neighborSum += rawScores[prev];
+                        neighborCount++;
+                    }
+                }
+                if (pos + 1 < idxs.size()) {
+                    int next = idxs.get(pos + 1);
+                    if (candidates.get(next).timestampMs() - curTs <= TEMPORAL_WINDOW_MS) {
+                        neighborSum += rawScores[next];
+                        neighborCount++;
+                    }
+                }
+                if (neighborCount > 0) {
+                    smoothed[cur] = 0.65f * rawScores[cur] + 0.35f * (neighborSum / neighborCount);
+                }
+            }
+        }
+
+        // 2. Sort descending by smoothed score
+        List<Integer> order = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) order.add(i);
+        order.sort((a, b) -> Float.compare(smoothed[b], smoothed[a]));
+
+        // 3. Temporal NMS: return distinct moments instead of duplicate frames from the same shot
+        List<SearchResult> out = new ArrayList<>(Math.min(topK, n));
+        for (int idx : order) {
+            if (out.size() >= topK) break;
             FrameRecord r = candidates.get(idx);
-            float score = reranker.dotProduct(queryVec, vectors[idx]);
-            out.add(new SearchResult(r.frameId(), r.videoUri(), r.timestampMs(), score));
+            boolean tooClose = out.stream().anyMatch(prev ->
+                    prev.videoUri().equals(r.videoUri())
+                            && Math.abs(prev.timestampMs() - r.timestampMs()) <= TEMPORAL_WINDOW_MS);
+            if (!tooClose) {
+                out.add(new SearchResult(r.frameId(), r.videoUri(), r.timestampMs(), smoothed[idx]));
+            }
+        }
+        return out;
+    }
+
+    private List<SearchResult> fuseWithRrf(List<SearchResult> visualResults,
+                                           List<TranscriptHit> transcriptHits,
+                                           int topK) {
+        record MutableHit(String frameId, String videoUri, long timestampMs, float[] score) {}
+
+        List<MutableHit> fused = new ArrayList<>(visualResults.size());
+        for (SearchResult vr : visualResults) {
+            fused.add(new MutableHit(vr.frameId(), vr.videoUri(), vr.timestampMs(), new float[]{vr.score()}));
+        }
+
+        for (int i = 0; i < transcriptHits.size(); i++) {
+            TranscriptHit th = transcriptHits.get(i);
+            if (th.score() < MIN_ASR_BOOST_SCORE) continue;
+
+            float boost = Math.min(MAX_ASR_COSINE_BOOST, MAX_ASR_COSINE_BOOST * th.score());
+            MutableHit bestMatch = null;
+            long bestDist = Long.MAX_VALUE;
+
+            for (MutableHit candidate : fused) {
+                if (!candidate.videoUri().equals(th.videoUri())) continue;
+                long ts = candidate.timestampMs();
+                if (ts >= th.startMs() - TEMPORAL_WINDOW_MS && ts <= th.endMs() + TEMPORAL_WINDOW_MS) {
+                    long dist = Math.abs(ts - ((th.startMs() + th.endMs()) / 2));
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        bestMatch = candidate;
+                    }
+                }
+            }
+
+            if (bestMatch != null) {
+                bestMatch.score()[0] += boost;
+            }
+            if (i < 3) {
+                log.info("ASR boost [{} {}ms-{}ms] score={} text=\"{}\"",
+                        th.videoUri(), th.startMs(), th.endMs(), th.score(), th.text());
+            }
+        }
+
+        fused.sort((a, b) -> Float.compare(b.score()[0], a.score()[0]));
+        List<SearchResult> out = new ArrayList<>(Math.min(topK, fused.size()));
+        for (MutableHit h : fused) {
+            if (out.size() >= topK) break;
+            out.add(new SearchResult(h.frameId(), h.videoUri(), h.timestampMs(), h.score()[0]));
         }
         return out;
     }
