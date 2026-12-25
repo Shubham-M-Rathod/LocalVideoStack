@@ -92,7 +92,7 @@ public class EmbeddingEngine {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
             opts.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL);
             opts.setInterOpNumThreads(1);
-            int threads = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 4));
+            int threads = Math.min(6, Math.max(4, Runtime.getRuntime().availableProcessors() / 2));
             opts.setIntraOpNumThreads(threads);
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
             OrtSession session = env.createSession(f.getAbsolutePath(), opts);
@@ -143,7 +143,7 @@ public class EmbeddingEngine {
             return zeros;
         }
 
-        final int maxBatch = 8;
+        final int maxBatch = 12;
         List<float[]> allEmbeddings = new ArrayList<>(images.size());
         try {
             String inputName = visionSession.getInputInfo().keySet().iterator().next();

@@ -25,7 +25,7 @@ public class AudioTranscriber {
 
     private static final Path WHISPER_EXE   = Path.of("models", "whisper", "whisper-cli.exe");
     private static final Path WHISPER_MODEL = Path.of("models", "whisper", "ggml-base.en-q5_1.bin");
-    private static final int  THREADS       = 2; // thermal-safe cap for 8 GB laptop
+    private static final int  THREADS = 4; // thermal-safe cap for 8 GB laptop
 
     private final JsonMapper jsonMapper;
 
